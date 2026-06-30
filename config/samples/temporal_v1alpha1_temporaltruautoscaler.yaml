@@ -25,6 +25,12 @@ spec:
   # and stays there for the full scaleDownCooldown window.
   scaleDownThreshold: 70
 
+  # Optional: once at minTRU, hand capacity back to Temporal's on-demand mode when
+  # utilization stays below 20% of the minTRU ceiling. Returns to provisioned minTRU
+  # when load climbs back above scaleUpThreshold. Omit to disable on-demand fallback;
+  # when set it must be less than scaleDownThreshold.
+  onDemandThreshold: 20
+
   # React to capacity pressure quickly.
   scaleUpCooldown: 5m
 

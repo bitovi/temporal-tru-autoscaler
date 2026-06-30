@@ -23,13 +23,15 @@ import (
 // ---------------------------------------------------------------------------
 
 type mockTemporalClient struct {
-	namespaceInfo *temporal.NamespaceInfo
-	namespaceErr  error
-	currentAPS    float64
-	apsErr        error
-	setTRUErr     error
-	setTRUCalled  bool
-	setTRUValue   int
+	namespaceInfo     *temporal.NamespaceInfo
+	namespaceErr      error
+	currentAPS        float64
+	apsErr            error
+	setTRUErr         error
+	setTRUCalled      bool
+	setTRUValue       int
+	setOnDemandErr    error
+	setOnDemandCalled bool
 }
 
 func (m *mockTemporalClient) GetNamespaceInfo(_ context.Context, _ string) (*temporal.NamespaceInfo, error) {
@@ -44,6 +46,11 @@ func (m *mockTemporalClient) SetTRU(_ context.Context, _ string, newTRU int) err
 	m.setTRUCalled = true
 	m.setTRUValue = newTRU
 	return m.setTRUErr
+}
+
+func (m *mockTemporalClient) SetOnDemand(_ context.Context, _ string) error {
+	m.setOnDemandCalled = true
+	return m.setOnDemandErr
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +302,9 @@ func TestReconcile_ScaleDown_AtMinTRU(t *testing.T) {
 	if mock.setTRUCalled {
 		t.Errorf("expected SetTRU NOT to be called (at minTRU=2)")
 	}
+	if mock.setOnDemandCalled {
+		t.Errorf("expected SetOnDemand NOT to be called (onDemandThreshold unset = disabled)")
+	}
 
 	updated := getAutoscaler(t, r, a.Name, a.Namespace)
 	atMin := false
@@ -305,6 +315,135 @@ func TestReconcile_ScaleDown_AtMinTRU(t *testing.T) {
 	}
 	if !atMin {
 		t.Errorf("expected AtMinimum condition to be True")
+	}
+}
+
+func TestReconcile_SwitchToOnDemand(t *testing.T) {
+	// At minTRU, util 5% < onDemandThreshold(20%), cooldown elapsed → switch to on-demand.
+	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	a := defaultAutoscaler()
+	a.Spec.OnDemandThreshold = 20
+	a.Status.LastScaleTime = &twoHoursAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityProvisioned, CurrentTRU: 2, APSCeiling: 1000},
+		currentAPS:    50, // 5%
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if !mock.setOnDemandCalled {
+		t.Fatal("expected SetOnDemand to be called")
+	}
+	updated := getAutoscaler(t, r, a.Name, a.Namespace)
+	if updated.Status.CapacityMode != string(temporal.CapacityOnDemand) {
+		t.Errorf("status.capacityMode = %q, want OnDemand", updated.Status.CapacityMode)
+	}
+}
+
+func TestReconcile_AtMin_StaysProvisioned(t *testing.T) {
+	// At minTRU, util 25% is below scaleDownThreshold(30%) but above onDemandThreshold(20%) → stay.
+	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	a := defaultAutoscaler()
+	a.Spec.OnDemandThreshold = 20
+	a.Status.LastScaleTime = &twoHoursAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityProvisioned, CurrentTRU: 2, APSCeiling: 1000},
+		currentAPS:    250, // 25%
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if mock.setOnDemandCalled {
+		t.Error("expected SetOnDemand NOT to be called between thresholds")
+	}
+}
+
+func TestReconcile_SwitchToOnDemand_CooldownBlocked(t *testing.T) {
+	// At minTRU, util below onDemandThreshold but scaleDownCooldown not elapsed → no switch.
+	tenMinutesAgo := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+	a := defaultAutoscaler()
+	a.Spec.OnDemandThreshold = 20
+	a.Status.LastScaleTime = &tenMinutesAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityProvisioned, CurrentTRU: 2, APSCeiling: 1000},
+		currentAPS:    50, // 5%
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if mock.setOnDemandCalled {
+		t.Error("expected SetOnDemand NOT to be called during cooldown")
+	}
+}
+
+func TestReconcile_OnDemand_SwitchBack(t *testing.T) {
+	// On-demand, util 80% vs minTRU ceiling > scaleUpThreshold(70%), cooldown elapsed → provisioned.
+	tenMinutesAgo := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+	a := defaultAutoscaler()
+	a.Status.LastScaleTime = &tenMinutesAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityOnDemand},
+		currentAPS:    800, // 800/(2*500)=80%
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if !mock.setTRUCalled || mock.setTRUValue != 2 {
+		t.Fatalf("expected SetTRU(minTRU=2), got called=%v value=%d", mock.setTRUCalled, mock.setTRUValue)
+	}
+	updated := getAutoscaler(t, r, a.Name, a.Namespace)
+	if updated.Status.CapacityMode != string(temporal.CapacityProvisioned) {
+		t.Errorf("status.capacityMode = %q, want Provisioned", updated.Status.CapacityMode)
+	}
+}
+
+func TestReconcile_OnDemand_SwitchBack_CooldownBlocked(t *testing.T) {
+	// On-demand, util above scaleUpThreshold but scaleUpCooldown not elapsed → no switch.
+	oneMinuteAgo := metav1.NewTime(time.Now().Add(-1 * time.Minute))
+	a := defaultAutoscaler()
+	a.Status.LastScaleTime = &oneMinuteAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityOnDemand},
+		currentAPS:    800, // 80% vs minTRU ceiling
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if mock.setTRUCalled {
+		t.Error("expected SetTRU NOT to be called during scale-up cooldown")
+	}
+}
+
+func TestReconcile_OnDemand_StaysOnDemand(t *testing.T) {
+	// On-demand, low util → stay on-demand.
+	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	a := defaultAutoscaler()
+	a.Status.LastScaleTime = &twoHoursAgo
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{Mode: temporal.CapacityOnDemand},
+		currentAPS:    100, // 10% vs minTRU ceiling
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if mock.setTRUCalled {
+		t.Error("expected SetTRU NOT to be called while on-demand and idle")
+	}
+	updated := getAutoscaler(t, r, a.Name, a.Namespace)
+	if updated.Status.CapacityMode != string(temporal.CapacityOnDemand) {
+		t.Errorf("status.capacityMode = %q, want OnDemand", updated.Status.CapacityMode)
 	}
 }
 

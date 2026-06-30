@@ -8,4 +8,5 @@ type Interface interface {
 	GetNamespaceInfo(ctx context.Context, namespace string) (*NamespaceInfo, error)
 	GetCurrentAPS(ctx context.Context, namespace string) (float64, error)
 	SetTRU(ctx context.Context, namespace string, newTRU int) error
+	SetOnDemand(ctx context.Context, namespace string) error
 }

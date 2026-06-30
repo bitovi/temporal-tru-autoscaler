@@ -29,6 +29,9 @@ spec:
     - jsonPath: .status.currentTRU
       name: CurrentTRU
       type: integer
+    - jsonPath: .status.capacityMode
+      name: Mode
+      type: string
     - jsonPath: .status.lastScaleTime
       name: LastScale
       type: string
@@ -100,6 +103,14 @@ spec:
                 required:
                 - name
                 type: object
+              onDemandThreshold:
+                description: |-
+                  OnDemandThreshold is the APS utilization percentage (against the minTRU ceiling)
+                  below which a namespace already at minTRU is switched to on-demand capacity.
+                  Omit to disable on-demand fallback; when set it must be less than scaleDownThreshold.
+                maximum: 100
+                minimum: 1
+                type: integer
               scaleDownCooldown:
                 default: 1h
                 description: |-
@@ -139,10 +150,17 @@ spec:
             - minTRU
             - temporalNamespace
             type: object
+            x-kubernetes-validations:
+            - message: onDemandThreshold must be less than scaleDownThreshold
+              rule: '!has(self.onDemandThreshold) || self.onDemandThreshold < self.scaleDownThreshold'
           status:
             description: TemporalTRUAutoscalerStatus defines the observed state of
               TemporalTRUAutoscaler.
             properties:
+              capacityMode:
+                description: 'CapacityMode is the current capacity mode: Provisioned
+                  or OnDemand.'
+                type: string
               conditions:
                 description: |-
                   Conditions contains the current conditions of the autoscaler.

@@ -83,10 +83,22 @@ func PrevValidTRU(current int) int {
 
 // NamespaceInfo contains the TRU level and APS ceiling for a Temporal Cloud namespace.
 type NamespaceInfo struct {
+	Mode       CapacityMode
 	CurrentTRU int
 	// APSCeiling is CurrentTRU * apsPerTRU.
 	APSCeiling float64
 }
+
+// CapacityMode is the capacity mode of a Temporal Cloud namespace.
+type CapacityMode string
+
+const (
+	CapacityProvisioned CapacityMode = "Provisioned"
+	CapacityOnDemand    CapacityMode = "OnDemand"
+)
+
+// APSCeilingForTRU returns the APS ceiling for a given TRU level.
+func APSCeilingForTRU(tru int) float64 { return float64(tru) * apsPerTRU }
 
 // Client communicates with the Temporal Cloud API and metrics endpoint.
 type Client struct {
@@ -158,6 +170,7 @@ type namespaceResponse struct {
 				Provisioned *struct {
 					Value float64 `json:"value"`
 				} `json:"provisioned"`
+				OnDemand *struct{} `json:"onDemand"`
 			} `json:"capacitySpec"`
 		} `json:"spec"`
 	} `json:"namespace"`
@@ -199,27 +212,44 @@ func (c *Client) GetNamespaceInfo(ctx context.Context, namespace string) (*Names
 		return nil, err
 	}
 
-	provisioned := nsResp.Namespace.Spec.CapacitySpec.Provisioned
-	if provisioned == nil {
-		return nil, fmt.Errorf("namespace %s is not in provisioned capacity mode", namespace)
+	capacity := nsResp.Namespace.Spec.CapacitySpec
+	if capacity.OnDemand != nil {
+		return &NamespaceInfo{Mode: CapacityOnDemand}, nil
+	}
+	if capacity.Provisioned == nil {
+		return nil, fmt.Errorf("namespace %s has no capacity spec", namespace)
 	}
 
-	currentTRU := int(provisioned.Value)
+	currentTRU := int(capacity.Provisioned.Value)
 	if currentTRU < 1 {
 		currentTRU = validTRUValues[0]
 	}
 
 	return &NamespaceInfo{
+		Mode:       CapacityProvisioned,
 		CurrentTRU: currentTRU,
 		APSCeiling: float64(currentTRU) * apsPerTRU,
 	}, nil
 }
 
-// SetTRU updates the TRU level for a namespace via the Temporal Cloud API.
-// It fetches the current namespace spec first, updates only the capacity field,
-// and POSTs the full spec back — required because the API replaces the entire spec,
-// and omitting fields like retentionDays causes a 400 error.
+// SetTRU switches a namespace to provisioned capacity at the given TRU level.
 func (c *Client) SetTRU(ctx context.Context, namespace string, newTRU int) error {
+	return c.setCapacitySpec(ctx, namespace, map[string]interface{}{
+		"provisioned": map[string]interface{}{"value": float64(newTRU)},
+	})
+}
+
+// SetOnDemand switches a namespace to on-demand capacity.
+func (c *Client) SetOnDemand(ctx context.Context, namespace string) error {
+	return c.setCapacitySpec(ctx, namespace, map[string]interface{}{
+		"onDemand": map[string]interface{}{},
+	})
+}
+
+// setCapacitySpec fetches the current namespace spec, replaces capacitySpec, and
+// POSTs the full spec back — required because the API replaces the entire spec, so
+// omitting fields like retentionDays causes a 400 error.
+func (c *Client) setCapacitySpec(ctx context.Context, namespace string, capacitySpec map[string]interface{}) error {
 	getURL := fmt.Sprintf("%s/cloud/namespaces/%s", c.apiBaseURL, namespace)
 
 	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL, nil)
@@ -230,7 +260,7 @@ func (c *Client) SetTRU(ctx context.Context, namespace string, newTRU int) error
 
 	getResp, err := c.httpClient.Do(getReq)
 	if err != nil {
-		return fmt.Errorf("fetching namespace before TRU update: %w", err)
+		return fmt.Errorf("fetching namespace before capacity update: %w", err)
 	}
 	getBody, _ := io.ReadAll(getResp.Body)
 	getResp.Body.Close()
@@ -252,12 +282,8 @@ func (c *Client) SetTRU(ctx context.Context, namespace string, newTRU int) error
 		return fmt.Errorf("namespace spec missing from GET response")
 	}
 
-	// Update only the capacitySpec.provisioned.value; leave all other fields intact.
-	spec["capacitySpec"] = map[string]interface{}{
-		"provisioned": map[string]interface{}{
-			"value": float64(newTRU),
-		},
-	}
+	// Replace only capacitySpec; leave all other fields intact.
+	spec["capacitySpec"] = capacitySpec
 
 	payload := map[string]interface{}{
 		"spec":            spec,
@@ -266,26 +292,26 @@ func (c *Client) SetTRU(ctx context.Context, namespace string, newTRU int) error
 
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshaling TRU update payload: %w", err)
+		return fmt.Errorf("marshaling capacity update payload: %w", err)
 	}
 
 	postURL := fmt.Sprintf("%s/cloud/namespaces/%s", c.apiBaseURL, namespace)
 	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, postURL, strings.NewReader(string(payloadBytes)))
 	if err != nil {
-		return fmt.Errorf("building TRU update request: %w", err)
+		return fmt.Errorf("building capacity update request: %w", err)
 	}
 	c.setAuthHeader(postReq)
 	postReq.Header.Set("Content-Type", "application/json")
 
 	postResp, err := c.httpClient.Do(postReq)
 	if err != nil {
-		return fmt.Errorf("calling TRU update API: %w", err)
+		return fmt.Errorf("calling capacity update API: %w", err)
 	}
 	defer postResp.Body.Close()
 
 	if postResp.StatusCode != http.StatusOK && postResp.StatusCode != http.StatusNoContent && postResp.StatusCode != http.StatusAccepted {
 		respBody, _ := io.ReadAll(postResp.Body)
-		return fmt.Errorf("temporal API returned %d on TRU update: %s", postResp.StatusCode, string(respBody))
+		return fmt.Errorf("temporal API returned %d on capacity update: %s", postResp.StatusCode, string(respBody))
 	}
 
 	return nil
@@ -339,7 +365,7 @@ type promQLResponse struct {
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Metric map[string]string `json:"metric"`
+			Metric map[string]string  `json:"metric"`
 			Value  [2]json.RawMessage `json:"value"` // [timestamp, value_string]
 		} `json:"result"`
 	} `json:"data"`

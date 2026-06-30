@@ -191,7 +191,7 @@ func TestGetNamespaceInfo_OnDemand(t *testing.T) {
 				"resourceVersion": "v1",
 				"spec": map[string]any{
 					"capacitySpec": map[string]any{
-						// provisioned is absent — on-demand mode
+						"onDemand": map[string]any{},
 					},
 				},
 			},
@@ -202,9 +202,12 @@ func TestGetNamespaceInfo_OnDemand(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(srv.URL)
-	_, err := c.GetNamespaceInfo(context.Background(), "my-ns")
-	if err == nil {
-		t.Fatal("expected error for on-demand namespace, got nil")
+	info, err := c.GetNamespaceInfo(context.Background(), "my-ns")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if info.Mode != CapacityOnDemand {
+		t.Errorf("Mode = %q, want OnDemand", info.Mode)
 	}
 }
 
@@ -318,6 +321,52 @@ func TestSetTRU_APIError(t *testing.T) {
 	err := c.SetTRU(context.Background(), "my-ns", 6)
 	if err == nil {
 		t.Fatal("expected error for non-200 POST response, got nil")
+	}
+}
+
+func TestSetOnDemand_SendsEmptyOnDemand(t *testing.T) {
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		if callCount == 1 {
+			resp := map[string]any{
+				"namespace": map[string]any{
+					"name":            "my-ns",
+					"resourceVersion": "rv1",
+					"spec": map[string]any{
+						"retentionDays": 30,
+						"capacitySpec": map[string]any{
+							"provisioned": map[string]any{"value": 2.0},
+						},
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		var body map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decoding body: %v", err)
+		}
+		spec, _ := body["spec"].(map[string]interface{})
+		capacitySpec, _ := spec["capacitySpec"].(map[string]interface{})
+		if _, ok := capacitySpec["onDemand"]; !ok {
+			t.Errorf("capacitySpec missing onDemand: %v", capacitySpec)
+		}
+		if _, ok := capacitySpec["provisioned"]; ok {
+			t.Errorf("capacitySpec should not contain provisioned: %v", capacitySpec)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv.URL)
+	if err := c.SetOnDemand(context.Background(), "my-ns"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if callCount != 2 {
+		t.Errorf("expected 2 HTTP calls (GET + POST), got %d", callCount)
 	}
 }
 

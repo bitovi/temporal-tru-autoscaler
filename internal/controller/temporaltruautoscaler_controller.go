@@ -34,12 +34,14 @@ const (
 
 // Kubernetes event reason strings.
 const (
-	reasonScaledUp            = "ScaledUp"
-	reasonScaledDown          = "ScaledDown"
-	reasonScaleBlockedCooldown = "ScaleBlockedCooldown"
-	reasonScaleBlockedBounds  = "ScaleBlockedBounds"
-	reasonAPIError            = "TemporalAPIError"
-	reasonReconciling         = "Reconciling"
+	reasonScaledUp              = "ScaledUp"
+	reasonScaledDown            = "ScaledDown"
+	reasonScaleBlockedCooldown  = "ScaleBlockedCooldown"
+	reasonScaleBlockedBounds    = "ScaleBlockedBounds"
+	reasonSwitchedToOnDemand    = "SwitchedToOnDemand"
+	reasonSwitchedToProvisioned = "SwitchedToProvisioned"
+	reasonAPIError              = "TemporalAPIError"
+	reasonReconciling           = "Reconciling"
 )
 
 // defaultReconcileInterval is how often the controller re-checks each resource
@@ -159,13 +161,19 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 
 	// Update currentTRU in status.
 	autoscaler.Status.CurrentTRU = currentTRU
+	autoscaler.Status.CapacityMode = string(nsInfo.Mode)
 
 	// 6. Evaluate scaling decisions.
 	scaledUp, scaledDown := false, false
 	var scaleErr error
 
-	now := time.Now()
 	spec := autoscaler.Spec
+
+	// On-demand mode has its own decision path: it can only return to provisioned
+	// at minTRU, so handle it separately and requeue.
+	if nsInfo.Mode == temporal.CapacityOnDemand {
+		return r.reconcileOnDemandMode(ctx, autoscaler, original, temporalClient, currentAPS)
+	}
 
 	switch {
 	case utilization > float64(spec.ScaleUpThreshold):
@@ -198,11 +206,7 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 				r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonScaledUp,
 					"Scaled up TRU from %d to %d (utilization was %.1f%%, threshold %d%%)",
 					currentTRU, newTRU, utilization, spec.ScaleUpThreshold)
-				autoscaler.Status.CurrentTRU = newTRU
-				t := metav1.NewTime(now)
-				autoscaler.Status.LastScaleTime = &t
-				dir := temporalv1alpha1.ScaleDirectionUp
-				autoscaler.Status.LastScaleDirection = &dir
+				r.recordScale(autoscaler, temporal.CapacityProvisioned, newTRU, temporalv1alpha1.ScaleDirectionUp)
 			}
 		}
 
@@ -215,13 +219,29 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 		// This satisfies the spec's intent: if a scale-up occurred recently, the
 		// cooldown window resets and we wait for a full period of low utilization.
 		if currentTRU <= spec.MinTRU {
-			logger.Info("scale-down blocked: already at minTRU",
-				"currentTRU", currentTRU, "minTRU", spec.MinTRU)
-			r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonScaleBlockedBounds,
-				"Scale-down blocked: currentTRU %d is already at minTRU %d (utilization %.1f%%)",
-				currentTRU, spec.MinTRU, utilization)
-			setCondition(&autoscaler.Status, conditionAtMinimum, metav1.ConditionTrue,
-				"AtMinimum", fmt.Sprintf("TRU at minimum (%d)", spec.MinTRU))
+			if utilization < float64(spec.OnDemandThreshold) &&
+				r.timeSinceLastScale(autoscaler, ScaleDown) >= spec.ScaleDownCooldown.Duration {
+				logger.Info("switching to on-demand", "minTRU", spec.MinTRU, "utilization", utilization)
+				scaleErr = temporalClient.SetOnDemand(ctx, spec.TemporalNamespace)
+				if scaleErr != nil {
+					logger.Error(scaleErr, "failed to switch to on-demand")
+					r.Recorder.Eventf(autoscaler, corev1.EventTypeWarning, reasonAPIError,
+						"Failed to switch to on-demand: %v", scaleErr)
+				} else {
+					scaledDown = true
+					r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonSwitchedToOnDemand,
+						"Switched to on-demand (utilization %.1f%% below %d%%)", utilization, spec.OnDemandThreshold)
+					r.recordScale(autoscaler, temporal.CapacityOnDemand, 0, temporalv1alpha1.ScaleDirectionDown)
+				}
+			} else {
+				logger.Info("scale-down blocked: already at minTRU",
+					"currentTRU", currentTRU, "minTRU", spec.MinTRU)
+				r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonScaleBlockedBounds,
+					"Scale-down blocked: currentTRU %d is already at minTRU %d (utilization %.1f%%)",
+					currentTRU, spec.MinTRU, utilization)
+				setCondition(&autoscaler.Status, conditionAtMinimum, metav1.ConditionTrue,
+					"AtMinimum", fmt.Sprintf("TRU at minimum (%d)", spec.MinTRU))
+			}
 		} else if sinceCooldown := r.timeSinceLastScale(autoscaler, ScaleDown); sinceCooldown < spec.ScaleDownCooldown.Duration {
 			remaining := spec.ScaleDownCooldown.Duration - sinceCooldown
 			logger.Info("scale-down blocked: cooldown active",
@@ -242,11 +262,7 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 				r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonScaledDown,
 					"Scaled down TRU from %d to %d (utilization was %.1f%%, threshold %d%%)",
 					currentTRU, newTRU, utilization, spec.ScaleDownThreshold)
-				autoscaler.Status.CurrentTRU = newTRU
-				t := metav1.NewTime(now)
-				autoscaler.Status.LastScaleTime = &t
-				dir := temporalv1alpha1.ScaleDirectionDown
-				autoscaler.Status.LastScaleDirection = &dir
+				r.recordScale(autoscaler, temporal.CapacityProvisioned, newTRU, temporalv1alpha1.ScaleDirectionDown)
 			}
 		}
 	}
@@ -318,6 +334,81 @@ func (r *TemporalTRUAutoscalerReconciler) timeSinceLastScale(
 	// The cooldown applies regardless of direction: any recent scale resets the
 	// window. This prevents rapid oscillation.
 	return time.Since(a.Status.LastScaleTime.Time)
+}
+
+// recordScale updates the status fields that track the most recent capacity
+// change: the new mode, TRU level, scale time, and direction.
+func (r *TemporalTRUAutoscalerReconciler) recordScale(
+	autoscaler *temporalv1alpha1.TemporalTRUAutoscaler,
+	mode temporal.CapacityMode,
+	tru int,
+	direction temporalv1alpha1.ScaleDirection,
+) {
+	autoscaler.Status.CapacityMode = string(mode)
+	autoscaler.Status.CurrentTRU = tru
+	t := metav1.NewTime(time.Now())
+	autoscaler.Status.LastScaleTime = &t
+	autoscaler.Status.LastScaleDirection = &direction
+}
+
+// reconcileOnDemandMode handles a namespace that is currently in on-demand
+// capacity. It returns to provisioned at minTRU once sustained load would
+// exceed the scale-up threshold, then patches status and requeues.
+func (r *TemporalTRUAutoscalerReconciler) reconcileOnDemandMode(
+	ctx context.Context,
+	autoscaler *temporalv1alpha1.TemporalTRUAutoscaler,
+	original *temporalv1alpha1.TemporalTRUAutoscaler,
+	temporalClient temporal.Interface,
+	currentAPS float64,
+) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	spec := autoscaler.Spec
+
+	// Measure utilization against the minTRU ceiling — the capacity we would
+	// return to — and switch back when load would exceed the scale-up threshold.
+	minUtil := currentAPS / temporal.APSCeilingForTRU(spec.MinTRU) * 100
+	switchedBack := false
+	var scaleErr error
+
+	if minUtil > float64(spec.ScaleUpThreshold) &&
+		r.timeSinceLastScale(autoscaler, ScaleUp) >= spec.ScaleUpCooldown.Duration {
+		logger.Info("switching to provisioned", "minTRU", spec.MinTRU, "utilization", minUtil)
+		scaleErr = temporalClient.SetTRU(ctx, spec.TemporalNamespace, spec.MinTRU)
+		if scaleErr != nil {
+			logger.Error(scaleErr, "failed to switch to provisioned")
+			r.Recorder.Eventf(autoscaler, corev1.EventTypeWarning, reasonAPIError,
+				"Failed to switch to provisioned: %v", scaleErr)
+		} else {
+			r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonSwitchedToProvisioned,
+				"Switched to provisioned at minTRU %d (utilization %.1f%%, threshold %d%%)",
+				spec.MinTRU, minUtil, spec.ScaleUpThreshold)
+			r.recordScale(autoscaler, temporal.CapacityProvisioned, spec.MinTRU, temporalv1alpha1.ScaleDirectionUp)
+			switchedBack = true
+		}
+	}
+
+	// On-demand sits below the provisioned range, so neither boundary applies.
+	setCondition(&autoscaler.Status, conditionAtMinimum, metav1.ConditionFalse,
+		"OnDemand", "Namespace is in on-demand mode")
+	setCondition(&autoscaler.Status, conditionAtMaximum, metav1.ConditionFalse,
+		"OnDemand", "Namespace is in on-demand mode")
+	if switchedBack {
+		setCondition(&autoscaler.Status, conditionScaling, metav1.ConditionTrue,
+			"ScaleInProgress", "A TRU scale action was performed")
+	} else {
+		setCondition(&autoscaler.Status, conditionScaling, metav1.ConditionFalse,
+			"Stable", "No scale action required")
+	}
+	if scaleErr == nil {
+		setCondition(&autoscaler.Status, conditionReady, metav1.ConditionTrue,
+			"Reconciled", "Controller reconciled successfully")
+	}
+
+	if err := r.patchStatus(ctx, autoscaler, original); err != nil {
+		logger.Error(err, "failed to patch status")
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: r.reconcileInterval()}, nil
 }
 
 // readCredentials retrieves the Temporal Cloud API key from the referenced Secret.

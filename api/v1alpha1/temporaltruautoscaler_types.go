@@ -12,6 +12,7 @@ type SecretReference struct {
 }
 
 // TemporalTRUAutoscalerSpec defines the desired state of TemporalTRUAutoscaler.
+// +kubebuilder:validation:XValidation:rule="!has(self.onDemandThreshold) || self.onDemandThreshold < self.scaleDownThreshold",message="onDemandThreshold must be less than scaleDownThreshold"
 type TemporalTRUAutoscalerSpec struct {
 	// TemporalNamespace is the Temporal Cloud namespace to manage.
 	// +kubebuilder:validation:Required
@@ -56,6 +57,13 @@ type TemporalTRUAutoscalerSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	ScaleDownThreshold int `json:"scaleDownThreshold,omitempty"`
 
+	// OnDemandThreshold is the APS utilization percentage (against the minTRU ceiling)
+	// below which a namespace already at minTRU is switched to on-demand capacity.
+	// Omit to disable on-demand fallback; when set it must be less than scaleDownThreshold.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	OnDemandThreshold int `json:"onDemandThreshold,omitempty"`
+
 	// ScaleUpCooldown is the minimum duration between successive scale-up actions.
 	// Defaults to 5 minutes.
 	// +kubebuilder:default="5m"
@@ -82,6 +90,10 @@ type TemporalTRUAutoscalerStatus struct {
 	// +optional
 	CurrentTRU int `json:"currentTRU,omitempty"`
 
+	// CapacityMode is the current capacity mode: Provisioned or OnDemand.
+	// +optional
+	CapacityMode string `json:"capacityMode,omitempty"`
+
 	// LastScaleTime is the timestamp of the most recent scale action.
 	// +optional
 	LastScaleTime *metav1.Time `json:"lastScaleTime,omitempty"`
@@ -107,6 +119,7 @@ type TemporalTRUAutoscalerStatus struct {
 // +kubebuilder:printcolumn:name="MinTRU",type="integer",JSONPath=".spec.minTRU"
 // +kubebuilder:printcolumn:name="MaxTRU",type="integer",JSONPath=".spec.maxTRU"
 // +kubebuilder:printcolumn:name="CurrentTRU",type="integer",JSONPath=".status.currentTRU"
+// +kubebuilder:printcolumn:name="Mode",type="string",JSONPath=".status.capacityMode"
 // +kubebuilder:printcolumn:name="LastScale",type="string",JSONPath=".status.lastScaleTime"
 // +kubebuilder:printcolumn:name="Direction",type="string",JSONPath=".status.lastScaleDirection"
 

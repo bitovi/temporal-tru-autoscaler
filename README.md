@@ -74,6 +74,7 @@ spec:
   maxTRU: 12                            # never scale above this
   scaleUpThreshold: 70                  # scale up when APS > 70% of ceiling
   scaleDownThreshold: 30                # scale down when APS < 30% of ceiling
+  onDemandThreshold: 20                 # optional: at minTRU, drop to on-demand when APS < 20% of ceiling
   scaleUpCooldown: 5m
   scaleDownCooldown: 1h
 ```
@@ -94,6 +95,7 @@ kubectl apply -f my-app-autoscaler.yaml
 | `maxTRU` | int | required | Maximum TRU — the operator will never scale above this |
 | `scaleUpThreshold` | int | `70` | APS utilization % that triggers a scale-up |
 | `scaleDownThreshold` | int | `70` | APS utilization % below which scale-down is considered |
+| `onDemandThreshold` | int | unset (disabled) | At `minTRU`, switch to on-demand capacity when utilization stays below this %. Omit to disable; when set it must be less than `scaleDownThreshold`. Returns to provisioned `minTRU` once utilization exceeds `scaleUpThreshold` |
 | `scaleUpCooldown` | duration | `5m` | Minimum time between scale-up actions |
 | `scaleDownCooldown` | duration | `1h` | Minimum time between scale-down actions |
 
