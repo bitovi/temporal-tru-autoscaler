@@ -23,11 +23,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+
+	"github.com/bitovi/temporal-tru-autoscaler/internal/metrics"
 )
 
 const (
@@ -333,26 +336,16 @@ func (c *Client) getCurrentAPSViaOpenMetrics(ctx context.Context, namespace stri
 	return parseAPSFromMetrics(resp.Body, namespace)
 }
 
-// promQLResponse is the JSON shape returned by the Prometheus query API.
-type promQLResponse struct {
-	Status string `json:"status"`
-	Data   struct {
-		ResultType string `json:"resultType"`
-		Result     []struct {
-			Metric map[string]string `json:"metric"`
-			Value  [2]json.RawMessage `json:"value"` // [timestamp, value_string]
-		} `json:"result"`
-	} `json:"data"`
-}
-
 // getCurrentAPSViaPromQL fetches APS from the account-specific PromQL API (mTLS).
-// It tries the v0 metric name first, then v1.
+// It tries the v0 metric name first, then v1. Background actions (is_background
+// label "true") are excluded so all APS sources agree on what counts toward the
+// namespace's action limit.
 func (c *Client) getCurrentAPSViaPromQL(ctx context.Context, namespace string) (float64, error) {
 	for _, metricName := range []string{"temporal_cloud_v0_total_action_count", apsMetricName} {
-		query := fmt.Sprintf(`%s{namespace="%s"}`, metricName, namespace)
-		url := fmt.Sprintf("%s?query=%s", c.metricsBaseURL, query)
+		query := fmt.Sprintf(`%s{namespace=%q}`, metricName, namespace)
+		reqURL := c.metricsBaseURL + "?" + url.Values{"query": {query}}.Encode()
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			return 0, fmt.Errorf("building PromQL request: %w", err)
 		}
@@ -368,31 +361,23 @@ func (c *Client) getCurrentAPSViaPromQL(ctx context.Context, namespace string) (
 			return 0, fmt.Errorf("PromQL endpoint returned %d: %s", resp.StatusCode, string(body))
 		}
 
-		var pr promQLResponse
-		if err := json.Unmarshal(body, &pr); err != nil {
-			return 0, fmt.Errorf("parsing PromQL response: %w", err)
-		}
-
-		if pr.Status != "success" {
-			return 0, fmt.Errorf("PromQL query returned status %q", pr.Status)
+		samples, err := metrics.ParseInstantVector(body)
+		if err != nil {
+			return 0, err
 		}
 
 		var totalAPS float64
-		for _, r := range pr.Data.Result {
-			if ns, ok := r.Metric["namespace"]; ok && ns != namespace {
+		for _, s := range samples {
+			if ns, ok := s.Labels["namespace"]; ok && ns != namespace {
 				continue
 			}
-			var valStr string
-			if err := json.Unmarshal(r.Value[1], &valStr); err != nil {
+			if s.Labels["is_background"] == "true" {
 				continue
 			}
-			var v float64
-			if _, err := fmt.Sscanf(valStr, "%f", &v); err == nil {
-				totalAPS += v
-			}
+			totalAPS += s.Value
 		}
 
-		if len(pr.Data.Result) > 0 || totalAPS > 0 {
+		if len(samples) > 0 {
 			return totalAPS, nil
 		}
 		// No results for this metric name; try the next one.
@@ -404,6 +389,8 @@ func (c *Client) getCurrentAPSViaPromQL(ctx context.Context, namespace string) (
 
 // parseAPSFromMetrics parses Prometheus text-format metrics and extracts the APS
 // value for the given namespace from temporal_cloud_v1_total_action_count.
+// Background actions (is_background label "true") are excluded so all APS
+// sources agree on what counts toward the namespace's action limit.
 func parseAPSFromMetrics(r io.Reader, namespace string) (float64, error) {
 	parser := expfmt.TextParser{}
 	metricFamilies, err := parser.TextToMetricFamilies(r)
@@ -420,6 +407,9 @@ func parseAPSFromMetrics(r io.Reader, namespace string) (float64, error) {
 	var totalAPS float64
 	for _, m := range family.GetMetric() {
 		if !metricMatchesNamespace(m, namespace) {
+			continue
+		}
+		if labelValue(m, "is_background") == "true" {
 			continue
 		}
 		switch family.GetType() {
@@ -446,6 +436,16 @@ func metricMatchesNamespace(m *dto.Metric, namespace string) bool {
 	}
 	// No temporal_namespace label present — include the metric.
 	return true
+}
+
+// labelValue returns the value of the named label, or "" when absent.
+func labelValue(m *dto.Metric, name string) string {
+	for _, lp := range m.GetLabel() {
+		if lp.GetName() == name {
+			return lp.GetValue()
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------

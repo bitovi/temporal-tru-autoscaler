@@ -79,6 +79,46 @@ spec:
                   never scale above this.
                 minimum: 1
                 type: integer
+              metricsSource:
+                description: |-
+                  MetricsSource optionally selects an external metrics database to read APS
+                  from instead of the Temporal Cloud OpenMetrics endpoint. Required in
+                  practice when autoscaling more than one namespace per account.
+                properties:
+                  promql:
+                    description: PromQL reads APS from a PromQL-compatible query API.
+                    properties:
+                      authSecretRef:
+                        description: |-
+                          AuthSecretRef optionally references a Secret with credentials: key
+                          "bearerToken", or "username" and "password"; optional "caCert" (PEM)
+                          adds a custom TLS CA.
+                        properties:
+                          name:
+                            description: Name is the name of the Secret in the same
+                              namespace as the controller.
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      query:
+                        description: |-
+                          Query is the PromQL expression returning the namespace's current APS;
+                          "{{namespace}}" is replaced with spec.temporalNamespace. Temporal Cloud
+                          v1 metrics are pre-computed per-second rates, so rate() must NOT be
+                          applied. Defaults to:
+                            sum(temporal_cloud_v1_total_action_count{temporal_namespace="{{namespace}}", is_background="false"})
+                        type: string
+                      url:
+                        description: |-
+                          URL is the base URL of the PromQL server, e.g.
+                          "http://prometheus.monitoring.svc:9090".
+                        pattern: ^https?://
+                        type: string
+                    required:
+                    - url
+                    type: object
+                type: object
               minTRU:
                 description: MinTRU is the minimum TRU level; the controller will
                   never scale below this.

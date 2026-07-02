@@ -80,6 +80,33 @@ spec:
                   properties:
                     name:
                       type: string
+                observabilitySecretRef:
+                  type: object
+                  required:
+                    - name
+                  properties:
+                    name:
+                      type: string
+                metricsSource:
+                  type: object
+                  properties:
+                    promql:
+                      type: object
+                      required:
+                        - url
+                      properties:
+                        url:
+                          type: string
+                          pattern: ^https?://
+                        query:
+                          type: string
+                        authSecretRef:
+                          type: object
+                          required:
+                            - name
+                          properties:
+                            name:
+                              type: string
                 minTRU:
                   type: integer
                   minimum: 1

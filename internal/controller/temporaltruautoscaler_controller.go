@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	temporalv1alpha1 "github.com/bitovi/temporal-tru-autoscaler/api/v1alpha1"
+	"github.com/bitovi/temporal-tru-autoscaler/internal/metrics"
 	"github.com/bitovi/temporal-tru-autoscaler/internal/temporal"
 )
 
@@ -68,6 +70,23 @@ type TemporalTRUAutoscalerReconciler struct {
 	// are present; override in tests to inject a mock.
 	// tlsCert and tlsKey are PEM-encoded; both must be non-nil to enable mTLS.
 	NewTemporalClient func(apiKey, accountID string, tlsCert, tlsKey []byte) temporal.Interface
+	// NewPromQLSource constructs the APS source used when
+	// spec.metricsSource.promql is set. Defaults to metrics.NewPromQLSource;
+	// override in tests to inject a mock.
+	NewPromQLSource func(url, query string, auth metrics.Auth) (metrics.APSSource, error)
+
+	// promqlSources caches the constructed PromQL source per resource so its
+	// HTTP client and connection pool are reused across reconciles. An entry is
+	// rebuilt when the resource's metricsSource config or auth secret changes.
+	promqlMu      sync.Mutex
+	promqlSources map[types.NamespacedName]promqlCacheEntry
+}
+
+// promqlCacheEntry is a cached PromQL source plus the config it was built from.
+type promqlCacheEntry struct {
+	url, query string
+	auth       metrics.Auth
+	source     metrics.APSSource
 }
 
 // Reconcile implements the main reconciliation loop for TemporalTRUAutoscaler.
@@ -78,7 +97,10 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 	autoscaler := &temporalv1alpha1.TemporalTRUAutoscaler{}
 	if err := r.Get(ctx, req.NamespacedName, autoscaler); err != nil {
 		if apierrors.IsNotFound(err) {
-			// Resource was deleted; nothing to do.
+			// Resource was deleted; drop its cached metrics source.
+			r.promqlMu.Lock()
+			delete(r.promqlSources, req.NamespacedName)
+			r.promqlMu.Unlock()
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -128,10 +150,11 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 		return ctrl.Result{RequeueAfter: r.reconcileInterval()}, nil
 	}
 
-	// 4. Fetch current APS from the Temporal Cloud Prometheus metrics endpoint.
-	currentAPS, err := temporalClient.GetCurrentAPS(ctx, autoscaler.Spec.TemporalNamespace)
+	// 4. Fetch current APS — from the external metrics database when
+	// spec.metricsSource is set, otherwise from the Temporal Cloud metrics endpoint.
+	currentAPS, err := r.fetchAPS(ctx, autoscaler, temporalClient)
 	if err != nil {
-		logger.Error(err, "failed to fetch APS metrics from Temporal Cloud",
+		logger.Error(err, "failed to fetch APS metrics",
 			"namespace", autoscaler.Spec.TemporalNamespace)
 		r.Recorder.Eventf(autoscaler, corev1.EventTypeWarning, reasonAPIError,
 			"Failed to fetch APS metrics for %q: %v", autoscaler.Spec.TemporalNamespace, err)
@@ -327,19 +350,15 @@ func (r *TemporalTRUAutoscalerReconciler) readCredentials(
 	ctx context.Context,
 	autoscaler *temporalv1alpha1.TemporalTRUAutoscaler,
 ) (string, string, error) {
-	secret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Namespace: r.ControllerNamespace,
-		Name:      autoscaler.Spec.CredentialsSecretRef.Name,
-	}
-	if err := r.Get(ctx, secretKey, secret); err != nil {
-		return "", "", fmt.Errorf("get secret %s/%s: %w", secretKey.Namespace, secretKey.Name, err)
+	secret, err := r.getSecret(ctx, autoscaler.Spec.CredentialsSecretRef.Name)
+	if err != nil {
+		return "", "", err
 	}
 
 	apiKey, ok := secret.Data["apiKey"]
 	if !ok {
 		return "", "", fmt.Errorf("secret %s/%s is missing required key 'apiKey'",
-			secretKey.Namespace, secretKey.Name)
+			r.ControllerNamespace, autoscaler.Spec.CredentialsSecretRef.Name)
 	}
 
 	// accountId is optional; it may be embedded in the namespace name (ns.accountId format)
@@ -365,21 +384,113 @@ func (r *TemporalTRUAutoscalerReconciler) readObservabilityCreds(
 	if autoscaler.Spec.ObservabilitySecretRef == nil {
 		return nil, nil, nil
 	}
-	secret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Namespace: r.ControllerNamespace,
-		Name:      autoscaler.Spec.ObservabilitySecretRef.Name,
-	}
-	if err := r.Get(ctx, secretKey, secret); err != nil {
-		return nil, nil, fmt.Errorf("get observability secret %s/%s: %w", secretKey.Namespace, secretKey.Name, err)
+	secret, err := r.getSecret(ctx, autoscaler.Spec.ObservabilitySecretRef.Name)
+	if err != nil {
+		return nil, nil, err
 	}
 	certPEM = secret.Data["clientCert"]
 	keyPEM = secret.Data["clientKey"]
 	if len(certPEM) == 0 || len(keyPEM) == 0 {
 		return nil, nil, fmt.Errorf("observability secret %s/%s must contain 'clientCert' and 'clientKey'",
-			secretKey.Namespace, secretKey.Name)
+			r.ControllerNamespace, autoscaler.Spec.ObservabilitySecretRef.Name)
 	}
 	return certPEM, keyPEM, nil
+}
+
+// getSecret fetches the named Secret from the controller namespace.
+func (r *TemporalTRUAutoscalerReconciler) getSecret(ctx context.Context, name string) (*corev1.Secret, error) {
+	secret := &corev1.Secret{}
+	key := types.NamespacedName{Namespace: r.ControllerNamespace, Name: name}
+	if err := r.Get(ctx, key, secret); err != nil {
+		return nil, fmt.Errorf("get secret %s/%s: %w", key.Namespace, key.Name, err)
+	}
+	return secret, nil
+}
+
+// fetchAPS returns the namespace's current APS from the configured source: a
+// PromQL query API when spec.metricsSource.promql is set, otherwise the
+// Temporal Cloud client (direct OpenMetrics scrape).
+func (r *TemporalTRUAutoscalerReconciler) fetchAPS(
+	ctx context.Context,
+	autoscaler *temporalv1alpha1.TemporalTRUAutoscaler,
+	temporalClient temporal.Interface,
+) (float64, error) {
+	source, err := r.apsSource(ctx, autoscaler, temporalClient)
+	if err != nil {
+		return 0, err
+	}
+	return source.GetCurrentAPS(ctx, autoscaler.Spec.TemporalNamespace)
+}
+
+// apsSource resolves the APS source for this autoscaler, reusing the cached
+// PromQL source when the resource's config and credentials are unchanged.
+func (r *TemporalTRUAutoscalerReconciler) apsSource(
+	ctx context.Context,
+	autoscaler *temporalv1alpha1.TemporalTRUAutoscaler,
+	temporalClient temporal.Interface,
+) (metrics.APSSource, error) {
+	src := autoscaler.Spec.MetricsSource
+	if src == nil || src.PromQL == nil {
+		return temporalClient, nil
+	}
+
+	auth, err := r.readPromQLAuth(ctx, src.PromQL.AuthSecretRef)
+	if err != nil {
+		return nil, err
+	}
+
+	key := types.NamespacedName{Namespace: autoscaler.Namespace, Name: autoscaler.Name}
+	r.promqlMu.Lock()
+	defer r.promqlMu.Unlock()
+	if e, ok := r.promqlSources[key]; ok &&
+		e.url == src.PromQL.URL && e.query == src.PromQL.Query && e.auth.Equal(auth) {
+		return e.source, nil
+	}
+
+	source, err := r.newPromQLSource(src.PromQL.URL, src.PromQL.Query, auth)
+	if err != nil {
+		return nil, err
+	}
+	if r.promqlSources == nil {
+		r.promqlSources = make(map[types.NamespacedName]promqlCacheEntry)
+	}
+	r.promqlSources[key] = promqlCacheEntry{
+		url:    src.PromQL.URL,
+		query:  src.PromQL.Query,
+		auth:   auth,
+		source: source,
+	}
+	return source, nil
+}
+
+// newPromQLSource invokes the configurable factory.
+func (r *TemporalTRUAutoscalerReconciler) newPromQLSource(url, query string, auth metrics.Auth) (metrics.APSSource, error) {
+	if r.NewPromQLSource != nil {
+		return r.NewPromQLSource(url, query, auth)
+	}
+	return metrics.NewPromQLSource(url, query, auth)
+}
+
+// readPromQLAuth reads the optional PromQL auth secret. Recognized keys:
+// "bearerToken", "username"/"password", and "caCert" (PEM). Returns zero-value
+// auth (no error) when ref is nil.
+func (r *TemporalTRUAutoscalerReconciler) readPromQLAuth(
+	ctx context.Context,
+	ref *temporalv1alpha1.SecretReference,
+) (metrics.Auth, error) {
+	if ref == nil {
+		return metrics.Auth{}, nil
+	}
+	secret, err := r.getSecret(ctx, ref.Name)
+	if err != nil {
+		return metrics.Auth{}, err
+	}
+	return metrics.Auth{
+		BearerToken: strings.TrimSpace(string(secret.Data["bearerToken"])),
+		Username:    strings.TrimSpace(string(secret.Data["username"])),
+		Password:    string(secret.Data["password"]),
+		CACertPEM:   secret.Data["caCert"],
+	}, nil
 }
 
 // patchStatus applies a status-only patch to avoid overwriting the spec.

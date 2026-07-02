@@ -11,6 +11,41 @@ type SecretReference struct {
 	Name string `json:"name"`
 }
 
+// PromQLMetricsSource configures reading APS from any server exposing the
+// standard PromQL instant-query API at /api/v1/query (Prometheus, Thanos,
+// Mimir, VictoriaMetrics, Grafana Cloud, ...).
+type PromQLMetricsSource struct {
+	// URL is the base URL of the PromQL server, e.g.
+	// "http://prometheus.monitoring.svc:9090".
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^https?://`
+	URL string `json:"url"`
+
+	// Query is the PromQL expression returning the namespace's current APS;
+	// "{{namespace}}" is replaced with spec.temporalNamespace. Temporal Cloud
+	// v1 metrics are pre-computed per-second rates, so rate() must NOT be
+	// applied. Defaults to:
+	//   sum(temporal_cloud_v1_total_action_count{temporal_namespace="{{namespace}}", is_background="false"})
+	// +optional
+	Query string `json:"query,omitempty"`
+
+	// AuthSecretRef optionally references a Secret with credentials: key
+	// "bearerToken", or "username" and "password"; optional "caCert" (PEM)
+	// adds a custom TLS CA.
+	// +optional
+	AuthSecretRef *SecretReference `json:"authSecretRef,omitempty"`
+}
+
+// MetricsSource selects where the controller reads APS metrics from.
+// When omitted, the controller scrapes the Temporal Cloud OpenMetrics endpoint
+// directly — viable for at most one autoscaler per account due to that
+// endpoint's 180 requests/hour account rate limit.
+type MetricsSource struct {
+	// PromQL reads APS from a PromQL-compatible query API.
+	// +optional
+	PromQL *PromQLMetricsSource `json:"promql,omitempty"`
+}
+
 // TemporalTRUAutoscalerSpec defines the desired state of TemporalTRUAutoscaler.
 type TemporalTRUAutoscalerSpec struct {
 	// TemporalNamespace is the Temporal Cloud namespace to manage.
@@ -31,6 +66,12 @@ type TemporalTRUAutoscalerSpec struct {
 	// API key (Bearer token), which works for accounts without a CA cert configured.
 	// +optional
 	ObservabilitySecretRef *SecretReference `json:"observabilitySecretRef,omitempty"`
+
+	// MetricsSource optionally selects an external metrics database to read APS
+	// from instead of the Temporal Cloud OpenMetrics endpoint. Required in
+	// practice when autoscaling more than one namespace per account.
+	// +optional
+	MetricsSource *MetricsSource `json:"metricsSource,omitempty"`
 
 	// MinTRU is the minimum TRU level; the controller will never scale below this.
 	// +kubebuilder:validation:Required

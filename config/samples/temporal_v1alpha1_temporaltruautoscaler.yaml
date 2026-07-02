@@ -14,6 +14,23 @@ spec:
   credentialsSecretRef:
     name: temporal-cloud-api-key
 
+  # Optional: read APS from a metrics database exposing the standard PromQL
+  # query API (Prometheus, Thanos, Mimir, VictoriaMetrics, Grafana Cloud, ...)
+  # instead of scraping the Temporal Cloud OpenMetrics endpoint directly.
+  # Required in practice for more than one autoscaler per account — the
+  # OpenMetrics endpoint allows only 180 requests per account per hour.
+  # metricsSource:
+  #   promql:
+  #     url: http://prometheus.monitoring.svc:9090
+  #     # Optional query override; {{namespace}} is replaced with
+  #     # spec.temporalNamespace. Temporal Cloud v1 metrics are pre-computed
+  #     # per-second rates, so do NOT wrap them in rate(). Default:
+  #     # query: sum(temporal_cloud_v1_total_action_count{temporal_namespace="{{namespace}}", is_background="false"})
+  #     # Optional auth Secret with key "bearerToken", or "username"+"password";
+  #     # add "caCert" (PEM) for a custom TLS CA.
+  #     # authSecretRef:
+  #     #   name: promql-credentials
+
   # TRU bounds — the controller will never scale outside this range.
   minTRU: 5
   maxTRU: 50

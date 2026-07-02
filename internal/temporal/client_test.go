@@ -110,6 +110,25 @@ func TestParseAPSFromMetrics_FiltersOtherNamespace(t *testing.T) {
 	}
 }
 
+func TestParseAPSFromMetrics_SkipsBackgroundActions(t *testing.T) {
+	// Only foreground actions count toward the namespace's action limit; the
+	// PromQL default query filters is_background="false" and the scrape path
+	// must agree.
+	body := fmt.Sprintf(`# HELP %s Total actions per second
+# TYPE %s gauge
+%s{temporal_namespace="my-ns",is_background="false"} 100.0
+%s{temporal_namespace="my-ns",is_background="true"} 50.0
+`, apsMetricName, apsMetricName, apsMetricName, apsMetricName)
+
+	got, err := parseAPSFromMetrics(strings.NewReader(body), "my-ns")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != 100.0 {
+		t.Errorf("got %.1f, want 100.0 (background actions excluded)", got)
+	}
+}
+
 func TestParseAPSFromMetrics_MetricAbsent(t *testing.T) {
 	body := `# HELP some_other_metric irrelevant
 # TYPE some_other_metric gauge
@@ -350,6 +369,36 @@ func TestGetCurrentAPS(t *testing.T) {
 	}
 	if aps != 750.0 {
 		t.Errorf("got %.1f, want 750.0", aps)
+	}
+}
+
+func TestGetCurrentAPS_PromQLPath(t *testing.T) {
+	// mTLS mode queries the account-specific PromQL API. The query must arrive
+	// URL-encoded, and background-action samples must be excluded from the sum.
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query().Get("query")
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
+			{"metric":{"namespace":"my-ns"},"value":[1700000000,"80"]},
+			{"metric":{"namespace":"my-ns","is_background":"true"},"value":[1700000000,"20"]},
+			{"metric":{"namespace":"other-ns"},"value":[1700000000,"999"]}
+		]}}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv.URL)
+	c.metricsBaseURL = srv.URL
+	c.metricsUseMTLS = true
+
+	aps, err := c.GetCurrentAPS(context.Background(), "my-ns")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if aps != 80.0 {
+		t.Errorf("got %.1f, want 80.0 (other namespace and background excluded)", aps)
+	}
+	if !strings.Contains(gotQuery, `namespace="my-ns"`) {
+		t.Errorf("query = %q, want a namespace label matcher", gotQuery)
 	}
 }
 

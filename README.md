@@ -82,6 +82,43 @@ spec:
 kubectl apply -f my-app-autoscaler.yaml
 ```
 
+## Metrics sources
+
+By default the operator reads APS by scraping the Temporal Cloud OpenMetrics endpoint directly. That endpoint is **rate limited to 180 requests per account per hour** (~3/minute) — a single autoscaler at the default 30s reconcile interval already uses 120 of those, so direct scraping only works for **one autoscaler per account**, and even then it competes with any Prometheus scraper you already run against the same endpoint.
+
+For anything beyond that, point the autoscaler at the metrics database you export Temporal Cloud metrics into. Anything exposing the standard PromQL query API (`/api/v1/query`) works: Prometheus, Thanos, Mimir, VictoriaMetrics, Grafana Cloud, etc. This also gives you smoother scaling inputs — you can query over a time window instead of the single most recent data point the OpenMetrics endpoint exposes.
+
+If you don't already export Temporal Cloud metrics, add a scrape job following [Temporal's Prometheus integration guide](https://docs.temporal.io/cloud/metrics/openmetrics/metrics-integrations#prometheus-grafana), then configure:
+
+```yaml
+spec:
+  temporalNamespace: my-app.abc123
+  # ...
+  metricsSource:
+    promql:
+      url: http://prometheus.monitoring.svc:9090
+      # Optional Secret for endpoints requiring auth. Keys: "bearerToken",
+      # or "username"+"password"; add "caCert" (PEM) for a custom TLS CA.
+      authSecretRef:
+        name: promql-credentials
+```
+
+The default query is:
+
+```promql
+sum(temporal_cloud_v1_total_action_count{temporal_namespace="{{namespace}}", is_background="false"})
+```
+
+`{{namespace}}` is replaced with `spec.temporalNamespace`. Override it with `query:` if your pipeline renames metrics or labels, or to smooth scaling decisions, e.g. scale on the peak over the last 5 minutes:
+
+```yaml
+      query: max_over_time(sum(temporal_cloud_v1_total_action_count{temporal_namespace="{{namespace}}", is_background="false"})[5m:1m])
+```
+
+> WARNING: Temporal Cloud v1 metrics are **pre-computed per-second rates** stored as gauges — do **not** wrap them in `rate()`. The query must return an instant vector; its summed value is interpreted as current APS.
+
+> **Note on data gaps:** an empty query result is treated as **0 APS** — the same convention as the direct scrape, and necessary so idle namespaces can scale down. The flip side: if your pipeline stops ingesting the series (scrape gap, relabeling, retention), the autoscaler reads zero traffic and may take one scale-down step once the cooldown allows. A windowed query like the `max_over_time` example above rides out short gaps; alert on absence of the series for anything longer.
+
 ## Configuration reference
 
 ### Spec fields
@@ -90,6 +127,9 @@ kubectl apply -f my-app-autoscaler.yaml
 |---|---|---|---|
 | `temporalNamespace` | string | required | Temporal Cloud namespace to manage. Format: `name.accountId` |
 | `credentialsSecretRef.name` | string | required | Name of the Secret containing `apiKey` (and optionally `accountId`) |
+| `metricsSource.promql.url` | string | — | Base URL of a PromQL query API to read APS from (see [Metrics sources](#metrics-sources)) |
+| `metricsSource.promql.query` | string | see above | Query override; `{{namespace}}` is replaced with `temporalNamespace` |
+| `metricsSource.promql.authSecretRef.name` | string | — | Secret with `bearerToken` or `username`/`password` (+ optional `caCert`) |
 | `minTRU` | int | required | Minimum TRU — the operator will never scale below this |
 | `maxTRU` | int | required | Maximum TRU — the operator will never scale above this |
 | `scaleUpThreshold` | int | `70` | APS utilization % that triggers a scale-up |

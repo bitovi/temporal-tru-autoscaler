@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	temporalv1alpha1 "github.com/bitovi/temporal-tru-autoscaler/api/v1alpha1"
+	"github.com/bitovi/temporal-tru-autoscaler/internal/metrics"
 	"github.com/bitovi/temporal-tru-autoscaler/internal/temporal"
 )
 
@@ -44,6 +45,16 @@ func (m *mockTemporalClient) SetTRU(_ context.Context, _ string, newTRU int) err
 	m.setTRUCalled = true
 	m.setTRUValue = newTRU
 	return m.setTRUErr
+}
+
+// mockAPSSource is a fixed-value metrics.APSSource for metricsSource tests.
+type mockAPSSource struct {
+	aps float64
+	err error
+}
+
+func (m *mockAPSSource) GetCurrentAPS(_ context.Context, _ string) (float64, error) {
+	return m.aps, m.err
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +449,123 @@ func TestReconcile_StatusCurrentTRUUpdated(t *testing.T) {
 	updated := getAutoscaler(t, r, a.Name, a.Namespace)
 	if updated.Status.CurrentTRU != 6 {
 		t.Errorf("status.currentTRU = %d, want 6", updated.Status.CurrentTRU)
+	}
+}
+
+func TestReconcile_PromQLMetricsSource(t *testing.T) {
+	// When spec.metricsSource.promql is set, APS must come from the PromQL
+	// source, not the Temporal Cloud client. The mock temporal client reports
+	// 0 APS; the PromQL source reports 90% utilization, so a scale-up proves
+	// the right source was used.
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 4, APSCeiling: 2000},
+		currentAPS:    0,
+	}
+	a := defaultAutoscaler()
+	a.Spec.MetricsSource = &temporalv1alpha1.MetricsSource{
+		PromQL: &temporalv1alpha1.PromQLMetricsSource{
+			URL: "http://prometheus.monitoring.svc:9090",
+		},
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	var gotURL, gotQuery string
+	r.NewPromQLSource = func(url, query string, _ metrics.Auth) (metrics.APSSource, error) {
+		gotURL, gotQuery = url, query
+		return &mockAPSSource{aps: 1800}, nil
+	}
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if gotURL != "http://prometheus.monitoring.svc:9090" {
+		t.Errorf("promql source URL = %q, want the spec URL", gotURL)
+	}
+	if gotQuery != "" {
+		t.Errorf("query = %q, want empty (spec did not set one)", gotQuery)
+	}
+	if !mock.setTRUCalled {
+		t.Fatal("expected scale-up driven by promql APS (90%)")
+	}
+	if mock.setTRUValue != 6 {
+		t.Errorf("SetTRU called with %d, want 6", mock.setTRUValue)
+	}
+}
+
+func TestReconcile_PromQLSourceCached(t *testing.T) {
+	// The PromQL source (and its HTTP connection pool) must be reused across
+	// reconciles while the config is unchanged.
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 4, APSCeiling: 2000},
+	}
+	a := defaultAutoscaler()
+	a.Spec.MetricsSource = &temporalv1alpha1.MetricsSource{
+		PromQL: &temporalv1alpha1.PromQLMetricsSource{URL: "http://prometheus:9090"},
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	builds := 0
+	r.NewPromQLSource = func(_, _ string, _ metrics.Auth) (metrics.APSSource, error) {
+		builds++
+		return &mockAPSSource{aps: 1000}, nil
+	}
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if builds != 1 {
+		t.Errorf("PromQL source built %d times across two reconciles, want 1 (cached)", builds)
+	}
+}
+
+func TestReconcile_PromQLAuthSecret(t *testing.T) {
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 4, APSCeiling: 2000},
+	}
+	a := defaultAutoscaler()
+	a.Spec.MetricsSource = &temporalv1alpha1.MetricsSource{
+		PromQL: &temporalv1alpha1.PromQLMetricsSource{
+			URL:           "http://prometheus:9090",
+			AuthSecretRef: &temporalv1alpha1.SecretReference{Name: "prom-creds"},
+		},
+	}
+	promSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "prom-creds", Namespace: "default"},
+		Data:       map[string][]byte{"bearerToken": []byte("tok-456\n")},
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret(), promSecret}, mock)
+
+	var gotAuth metrics.Auth
+	r.NewPromQLSource = func(_, _ string, auth metrics.Auth) (metrics.APSSource, error) {
+		gotAuth = auth
+		return &mockAPSSource{aps: 1000}, nil
+	}
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if gotAuth.BearerToken != "tok-456" {
+		t.Errorf("bearerToken = %q, want tok-456 (trimmed)", gotAuth.BearerToken)
+	}
+}
+
+func TestReconcile_PromQLAuthSecretMissing(t *testing.T) {
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 4, APSCeiling: 2000},
+	}
+	a := defaultAutoscaler()
+	a.Spec.MetricsSource = &temporalv1alpha1.MetricsSource{
+		PromQL: &temporalv1alpha1.PromQLMetricsSource{
+			URL:           "http://prometheus:9090",
+			AuthSecretRef: &temporalv1alpha1.SecretReference{Name: "does-not-exist"},
+		},
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	result := reconcileOnce(t, r, a.Name, a.Namespace)
+	if result.RequeueAfter == 0 {
+		t.Errorf("expected requeue when promql auth secret is missing")
+	}
+	if mock.setTRUCalled {
+		t.Errorf("expected no scale action when metrics source cannot be built")
 	}
 }
 
