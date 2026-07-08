@@ -82,6 +82,15 @@ type TemporalTRUAutoscalerStatus struct {
 	// +optional
 	CurrentTRU int `json:"currentTRU,omitempty"`
 
+	// LowUtilizationSince is the timestamp when utilization most recently dropped
+	// below scaleDownThreshold without interruption. Reset to nil whenever
+	// utilization rises back to or above scaleDownThreshold, or after a scale
+	// action. A scale-down is only performed once this has been set for the
+	// full scaleDownCooldown duration, so utilization must be sustained low
+	// rather than just sampled low once.
+	// +optional
+	LowUtilizationSince *metav1.Time `json:"lowUtilizationSince,omitempty"`
+
 	// LastScaleTime is the timestamp of the most recent scale action.
 	// +optional
 	LastScaleTime *metav1.Time `json:"lastScaleTime,omitempty"`

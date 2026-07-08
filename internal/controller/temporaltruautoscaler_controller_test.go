@@ -175,13 +175,11 @@ func TestReconcile_ScaleUp(t *testing.T) {
 
 func TestReconcile_ScaleDown(t *testing.T) {
 	// currentTRU=6, currentAPS=300 → utilization = 300/(6*500)*100 = 10% < 30% threshold
-	// Last scale was 2 hours ago → cooldown (1h) elapsed
+	// Utilization has been sustained low for 2 hours → scaleDownCooldown (1h) satisfied
 	// Expected: scale down to PrevValidTRU(6) = 4
 	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
-	dirUp := temporalv1alpha1.ScaleDirectionUp
 	a := defaultAutoscaler()
-	a.Status.LastScaleTime = &twoHoursAgo
-	a.Status.LastScaleDirection = &dirUp
+	a.Status.LowUtilizationSince = &twoHoursAgo
 
 	mock := &mockTemporalClient{
 		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 6, APSCeiling: 3000},
@@ -204,6 +202,38 @@ func TestReconcile_ScaleDown(t *testing.T) {
 	}
 	if updated.Status.LastScaleDirection == nil || *updated.Status.LastScaleDirection != temporalv1alpha1.ScaleDirectionDown {
 		t.Errorf("expected lastScaleDirection=Down")
+	}
+	if updated.Status.LowUtilizationSince != nil {
+		t.Errorf("expected LowUtilizationSince to be reset after a scale-down")
+	}
+}
+
+func TestReconcile_ScaleDown_SingleLowSampleNotSustained(t *testing.T) {
+	// Regression test: an old LastScaleTime must NOT be enough to allow a
+	// scale-down on the very first low reading. Utilization must be
+	// continuously low for the full scaleDownCooldown window.
+	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	dirUp := temporalv1alpha1.ScaleDirectionUp
+	a := defaultAutoscaler()
+	a.Status.LastScaleTime = &twoHoursAgo // stale/irrelevant to the scale-down decision now
+	a.Status.LastScaleDirection = &dirUp
+	// LowUtilizationSince is nil: this is the first reconcile to observe low utilization.
+
+	mock := &mockTemporalClient{
+		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 6, APSCeiling: 3000},
+		currentAPS:    300, // 10% < 30% threshold
+	}
+	r := buildReconciler(t, []runtime.Object{a, defaultSecret()}, mock)
+
+	reconcileOnce(t, r, a.Name, a.Namespace)
+
+	if mock.setTRUCalled {
+		t.Errorf("expected SetTRU NOT to be called (utilization only just dropped, not sustained), but it was called with %d", mock.setTRUValue)
+	}
+
+	updated := getAutoscaler(t, r, a.Name, a.Namespace)
+	if updated.Status.LowUtilizationSince == nil {
+		t.Errorf("expected LowUtilizationSince to be set to start tracking the low streak")
 	}
 }
 
@@ -229,12 +259,10 @@ func TestReconcile_ScaleUp_CooldownBlocked(t *testing.T) {
 }
 
 func TestReconcile_ScaleDown_CooldownBlocked(t *testing.T) {
-	// Last scale was 30 minutes ago; scaleDownCooldown is 1 hour → blocked.
+	// Utilization has only been low for 30 minutes; scaleDownCooldown is 1 hour → blocked.
 	thirtyMinutesAgo := metav1.NewTime(time.Now().Add(-30 * time.Minute))
-	dirUp := temporalv1alpha1.ScaleDirectionUp
 	a := defaultAutoscaler()
-	a.Status.LastScaleTime = &thirtyMinutesAgo
-	a.Status.LastScaleDirection = &dirUp
+	a.Status.LowUtilizationSince = &thirtyMinutesAgo
 
 	mock := &mockTemporalClient{
 		namespaceInfo: &temporal.NamespaceInfo{CurrentTRU: 6, APSCeiling: 3000},

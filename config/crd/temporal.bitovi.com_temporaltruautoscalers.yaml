@@ -221,6 +221,15 @@ spec:
                   action.
                 format: date-time
                 type: string
+              lowUtilizationSince:
+                description: LowUtilizationSince is the timestamp when utilization
+                  most recently dropped below scaleDownThreshold without interruption.
+                  Reset to nil whenever utilization rises back to or above scaleDownThreshold,
+                  or after a scale action. A scale-down is only performed once this
+                  has been set for the full scaleDownCooldown duration, so utilization
+                  must be sustained low rather than just sampled low once.
+                format: date-time
+                type: string
             type: object
         type: object
     served: true
