@@ -167,6 +167,18 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 	now := time.Now()
 	spec := autoscaler.Spec
 
+	// Track how long utilization has been continuously below scaleDownThreshold.
+	// This is what "sustained" is measured against below, a single low sample
+	// isn't enough, the condition must hold for the whole scaleDownCooldown window.
+	if utilization < float64(spec.ScaleDownThreshold) {
+		if autoscaler.Status.LowUtilizationSince == nil {
+			t := metav1.NewTime(now)
+			autoscaler.Status.LowUtilizationSince = &t
+		}
+	} else {
+		autoscaler.Status.LowUtilizationSince = nil
+	}
+
 	switch {
 	case utilization > float64(spec.ScaleUpThreshold):
 		// --- Scale-up evaluation ---
@@ -178,7 +190,7 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 				currentTRU, spec.MaxTRU, utilization)
 			setCondition(&autoscaler.Status, conditionAtMaximum, metav1.ConditionTrue,
 				"AtMaximum", fmt.Sprintf("TRU at maximum (%d)", spec.MaxTRU))
-		} else if sinceCooldown := r.timeSinceLastScale(autoscaler, ScaleUp); sinceCooldown < spec.ScaleUpCooldown.Duration {
+		} else if sinceCooldown := r.timeSinceLastScale(autoscaler); sinceCooldown < spec.ScaleUpCooldown.Duration {
 			remaining := spec.ScaleUpCooldown.Duration - sinceCooldown
 			logger.Info("scale-up blocked: cooldown active",
 				"remaining", remaining.Round(time.Second))
@@ -209,11 +221,9 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 	case utilization < float64(spec.ScaleDownThreshold):
 		// --- Scale-down evaluation ---
 		// Per spec: scale down only when utilization has been SUSTAINED below
-		// the threshold for the full scaleDownCooldown window. We implement this
-		// by treating scaleDownCooldown as the time that must elapse since the
-		// last scale action (in any direction) before a scale-down is attempted.
-		// This satisfies the spec's intent: if a scale-up occurred recently, the
-		// cooldown window resets and we wait for a full period of low utilization.
+		// the threshold for the full scaleDownCooldown window, not just sampled
+		// low once. LowUtilizationSince (set above) marks when the low streak
+		// started; it resets whenever utilization recovers or a scale happens.
 		if currentTRU <= spec.MinTRU {
 			logger.Info("scale-down blocked: already at minTRU",
 				"currentTRU", currentTRU, "minTRU", spec.MinTRU)
@@ -222,13 +232,13 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 				currentTRU, spec.MinTRU, utilization)
 			setCondition(&autoscaler.Status, conditionAtMinimum, metav1.ConditionTrue,
 				"AtMinimum", fmt.Sprintf("TRU at minimum (%d)", spec.MinTRU))
-		} else if sinceCooldown := r.timeSinceLastScale(autoscaler, ScaleDown); sinceCooldown < spec.ScaleDownCooldown.Duration {
-			remaining := spec.ScaleDownCooldown.Duration - sinceCooldown
-			logger.Info("scale-down blocked: cooldown active",
+		} else if sustainedFor := now.Sub(autoscaler.Status.LowUtilizationSince.Time); sustainedFor < spec.ScaleDownCooldown.Duration {
+			remaining := spec.ScaleDownCooldown.Duration - sustainedFor
+			logger.Info("scale-down blocked: utilization not yet sustained low long enough",
 				"remaining", remaining.Round(time.Second))
 			r.Recorder.Eventf(autoscaler, corev1.EventTypeNormal, reasonScaleBlockedCooldown,
-				"Scale-down blocked by cooldown (%.0fs remaining, utilization %.1f%%)",
-				remaining.Seconds(), utilization)
+				"Scale-down blocked: utilization must stay below %d%% for %.0fs more (currently %.1f%%)",
+				spec.ScaleDownThreshold, remaining.Seconds(), utilization)
 		} else {
 			newTRU := temporal.PrevValidTRU(currentTRU)
 			logger.Info("scaling down", "from", currentTRU, "to", newTRU)
@@ -247,6 +257,8 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 				autoscaler.Status.LastScaleTime = &t
 				dir := temporalv1alpha1.ScaleDirectionDown
 				autoscaler.Status.LastScaleDirection = &dir
+				// Require a fresh full sustained-low window before scaling down again.
+				autoscaler.Status.LowUtilizationSince = nil
 			}
 		}
 	}
@@ -297,26 +309,15 @@ func (r *TemporalTRUAutoscalerReconciler) Reconcile(ctx context.Context, req ctr
 // Helpers
 // ---------------------------------------------------------------------------
 
-// ScaleDirection is used internally to select the appropriate cooldown.
-type ScaleDirection int
-
-const (
-	ScaleUp   ScaleDirection = iota
-	ScaleDown ScaleDirection = iota
-)
-
 // timeSinceLastScale returns how long it has been since the last scale action
-// in the given direction. When no prior scale action exists, it returns a very
+// in either direction. When no prior scale action exists, it returns a very
 // large duration (effectively "never scaled") so the cooldown check always passes.
 func (r *TemporalTRUAutoscalerReconciler) timeSinceLastScale(
 	a *temporalv1alpha1.TemporalTRUAutoscaler,
-	direction ScaleDirection,
 ) time.Duration {
 	if a.Status.LastScaleTime == nil {
 		return 24 * 365 * time.Hour // effectively infinite — never scaled
 	}
-	// The cooldown applies regardless of direction: any recent scale resets the
-	// window. This prevents rapid oscillation.
 	return time.Since(a.Status.LastScaleTime.Time)
 }
 

@@ -110,6 +110,9 @@ spec:
                 lastScaleTime:
                   type: string
                   format: date-time
+                lowUtilizationSince:
+                  type: string
+                  format: date-time
                 lastScaleDirection:
                   type: string
                   enum:
